@@ -1,7 +1,12 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, HTTPException, File, UploadFile, Query
 from fastapi.middleware.cors import CORSMiddleware
-from .database import engine, Base
-from . import models
+from sqlalchemy.orm import Session
+from datetime import timedelta
+import PyPDF2
+import io
+
+from .database import engine, Base, get_db
+from . import models, schemas, utils
 
 # Create tables
 Base.metadata.create_all(bind=engine)
@@ -17,6 +22,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# ============= HEALTH CHECKS =============
+
 @app.get("/")
 def read_root():
     return {"message": "GetHired API is running"}
@@ -24,3 +31,331 @@ def read_root():
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+# ============= AUTH ENDPOINTS =============
+
+@app.post("/auth/register", response_model=schemas.TokenResponse)
+def register(user_data: schemas.UserRegister, db: Session = Depends(get_db)):
+    """Register a new user"""
+    
+    # Check if user already exists
+    existing_user = db.query(models.User).filter(models.User.email == user_data.email).first()
+    if existing_user:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    # Hash password and create user
+    hashed_password = utils.hash_password(user_data.password)
+    db_user = models.User(
+        email=user_data.email,
+        name=user_data.name,
+        password=hashed_password
+    )
+    db.add(db_user)
+    db.commit()
+    db.refresh(db_user)
+    
+    # Create token
+    access_token = utils.create_access_token(db_user.id)
+    
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": {
+            "id": db_user.id,
+            "email": db_user.email,
+            "name": db_user.name,
+            "created_at": db_user.created_at
+        }
+    }
+
+@app.post("/auth/login", response_model=schemas.TokenResponse)
+def login(user_data: schemas.UserLogin, db: Session = Depends(get_db)):
+    """Login user"""
+    
+    # Find user
+    db_user = db.query(models.User).filter(models.User.email == user_data.email).first()
+    if not db_user:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    
+    # Check password
+    if not utils.verify_password(user_data.password, db_user.password):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    
+    # Create token
+    access_token = utils.create_access_token(db_user.id)
+    
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": {
+            "id": db_user.id,
+            "email": db_user.email,
+            "name": db_user.name,
+            "created_at": db_user.created_at
+        }
+    }
+
+def get_current_user(token: str = Query(...), db: Session = Depends(get_db)) -> models.User:
+    """Get current user from token"""
+    user_id = utils.decode_token(token)
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    
+    user = db.query(models.User).filter(models.User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    
+    return user
+
+@app.get("/user/me", response_model=schemas.UserResponse)
+def get_user(current_user: models.User = Depends(get_current_user)):
+    """Get current user info"""
+    return {
+        "id": current_user.id,
+        "email": current_user.email,
+        "name": current_user.name,
+        "created_at": current_user.created_at
+    }
+
+# ============= JOBS ENDPOINTS =============
+
+@app.post("/admin/seed-jobs")
+def seed_jobs(db: Session = Depends(get_db)):
+    """Seed database with sample jobs (for testing)"""
+    
+    # Check if jobs already exist
+    existing = db.query(models.Job).count()
+    if existing > 0:
+        return {"message": f"{existing} jobs already exist"}
+    
+    sample_jobs = [
+        {
+            "title": "Junior Python Developer",
+            "company": "Tech Startup A",
+            "description": "Looking for a junior developer with Python experience",
+            "required_skills": "Python, FastAPI, SQLAlchemy, Git",
+            "experience_level": "junior"
+        },
+        {
+            "title": "ML Engineer",
+            "company": "AI Company B",
+            "description": "ML engineer for computer vision projects",
+            "required_skills": "Python, Machine Learning, YOLOv8, PyTorch, OpenCV",
+            "experience_level": "mid"
+        },
+        {
+            "title": "Full Stack Developer",
+            "company": "Startup C",
+            "description": "Full stack developer for web applications",
+            "required_skills": "Python, FastAPI, React, SQLAlchemy, JavaScript",
+            "experience_level": "mid"
+        },
+        {
+            "title": "AI/ML Internship",
+            "company": "Tech Corp D",
+            "description": "Internship in AI and machine learning",
+            "required_skills": "Python, Machine Learning, Data Science",
+            "experience_level": "junior"
+        },
+        {
+            "title": "Backend Engineer",
+            "company": "Fintech E",
+            "description": "Backend engineer for financial systems",
+            "required_skills": "Python, FastAPI, PostgreSQL, API Design",
+            "experience_level": "mid"
+        },
+        {
+            "title": "Computer Vision Intern",
+            "company": "Robotics F",
+            "description": "Computer vision internship for robotics",
+            "required_skills": "Python, OpenCV, YOLOv8, Image Processing",
+            "experience_level": "junior"
+        }
+    ]
+    
+    for job_data in sample_jobs:
+        db_job = models.Job(**job_data)
+        db.add(db_job)
+    
+    db.commit()
+    return {"message": f"Seeded {len(sample_jobs)} jobs"}
+
+@app.get("/jobs", response_model=list[schemas.JobResponse])
+def get_all_jobs(db: Session = Depends(get_db)):
+    """Get all jobs"""
+    jobs = db.query(models.Job).all()
+    return [
+        {
+            "id": job.id,
+            "title": job.title,
+            "company": job.company,
+            "description": job.description,
+            "required_skills": job.required_skills,
+            "experience_level": job.experience_level
+        }
+        for job in jobs
+    ]
+
+# ============= MATCHING ENDPOINT =============
+
+def calculate_match_score(resume_text: str, job_skills: str) -> int:
+    """Calculate match score between resume and job"""
+    resume_lower = resume_text.lower()
+    job_skills_lower = job_skills.lower()
+    
+    # Split skills and count matches
+    skills_list = [s.strip() for s in job_skills_lower.split(",")]
+    matched_skills = sum(1 for skill in skills_list if skill in resume_lower)
+    
+    # Calculate percentage
+    match_percentage = (matched_skills / len(skills_list)) * 100 if skills_list else 0
+    return int(match_percentage)
+
+@app.get("/user/matches")
+def get_job_matches(token: str = Query(...), db: Session = Depends(get_db)):
+    """Get job matches for current user based on their resume"""
+    
+    # Get current user
+    user = get_current_user(token, db)
+    
+    # Get user's resume
+    resume = db.query(models.Resume).filter(models.Resume.user_id == user.id).first()
+    if not resume:
+        raise HTTPException(status_code=404, detail="Resume not found. Please upload a resume first.")
+    
+    # Combine resume data
+    resume_text = f"{resume.skills} {resume.education} {resume.experience}"
+    
+    # Get all jobs and calculate match scores
+    all_jobs = db.query(models.Job).all()
+    matches = []
+    
+    for job in all_jobs:
+        match_score = calculate_match_score(resume_text, job.required_skills)
+        
+        # Only return jobs with at least 20% match
+        if match_score >= 20:
+            matches.append({
+                "id": job.id,
+                "title": job.title,
+                "company": job.company,
+                "description": job.description,
+                "required_skills": job.required_skills,
+                "experience_level": job.experience_level,
+                "match_score": match_score
+            })
+    
+    # Sort by match score (highest first)
+    matches.sort(key=lambda x: x["match_score"], reverse=True)
+    
+    return {
+        "user_id": user.id,
+        "total_matches": len(matches),
+        "matches": matches
+    }
+
+# ============= RESUME ENDPOINTS =============
+
+def parse_pdf_resume(file: UploadFile) -> dict:
+    """Parse PDF resume and extract text"""
+    try:
+        pdf_reader = PyPDF2.PdfReader(file.file)
+        text = ""
+        for page in pdf_reader.pages:
+            text += page.extract_text()
+        
+        return {
+            "skills": "extraction pending",
+            "education": text[:200] if len(text) > 200 else text,
+            "experience": text[200:400] if len(text) > 400 else text[200:]
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to parse PDF: {str(e)}")
+
+@app.post("/user/resume", response_model=schemas.ResumeResponse)
+async def upload_resume(token: str = Query(...), file: UploadFile = File(...), db: Session = Depends(get_db)):
+    """Upload and parse resume"""
+    
+    # Get current user
+    user = get_current_user(token, db)
+    
+    # Check file is PDF
+    if file.content_type != "application/pdf":
+        raise HTTPException(status_code=400, detail="Only PDF files allowed")
+    
+    # Parse resume
+    resume_data = parse_pdf_resume(file)
+    
+    # Delete old resume if exists
+    old_resume = db.query(models.Resume).filter(models.Resume.user_id == user.id).first()
+    if old_resume:
+        db.delete(old_resume)
+    
+    # Save new resume
+    db_resume = models.Resume(
+        user_id=user.id,
+        skills=resume_data["skills"],
+        education=resume_data["education"],
+        experience=resume_data["experience"]
+    )
+    db.add(db_resume)
+    db.commit()
+    db.refresh(db_resume)
+    
+    return {
+        "id": db_resume.id,
+        "user_id": db_resume.user_id,
+        "skills": db_resume.skills,
+        "education": db_resume.education,
+        "experience": db_resume.experience,
+        "uploaded_at": db_resume.uploaded_at
+    }
+
+@app.get("/user/resume", response_model=schemas.ResumeResponse)
+def get_resume(token: str = Query(...), db: Session = Depends(get_db)):
+    """Get user's resume"""
+    
+    user = get_current_user(token, db)
+    resume = db.query(models.Resume).filter(models.Resume.user_id == user.id).first()
+    
+    if not resume:
+        raise HTTPException(status_code=404, detail="Resume not found")
+    
+    return {
+        "id": resume.id,
+        "user_id": resume.user_id,
+        "skills": resume.skills,
+        "education": resume.education,
+        "experience": resume.experience,
+        "uploaded_at": resume.uploaded_at
+    }
+@app.post("/user/resume-text")
+def upload_resume_text(token: str = Query(...), resume_text: str = Query(...), db: Session = Depends(get_db)):
+    """Upload resume as text (for testing without PDF)"""
+    
+    user = get_current_user(token, db)
+    
+    # Delete old resume if exists
+    old_resume = db.query(models.Resume).filter(models.Resume.user_id == user.id).first()
+    if old_resume:
+        db.delete(old_resume)
+    
+    # Save new resume
+    db_resume = models.Resume(
+        user_id=user.id,
+        skills=resume_text[:300],
+        education=resume_text[300:600],
+        experience=resume_text[600:]
+    )
+    db.add(db_resume)
+    db.commit()
+    db.refresh(db_resume)
+    
+    return {
+        "id": db_resume.id,
+        "user_id": db_resume.user_id,
+        "skills": db_resume.skills,
+        "education": db_resume.education,
+        "experience": db_resume.experience,
+        "uploaded_at": db_resume.uploaded_at
+    }
