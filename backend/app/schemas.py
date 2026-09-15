@@ -49,3 +49,15 @@ class JobResponse(BaseModel):
     
     class Config:
         from_attributes = True
+
+# Application schemas
+class ApplicationResponse(BaseModel):
+    id: int
+    user_id: int
+    job_id: int
+    match_score: int
+    applied_at: datetime
+    job: JobResponse
+
+    class Config:
+        from_attributes = True

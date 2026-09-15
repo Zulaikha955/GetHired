@@ -2,6 +2,8 @@ import bcrypt
 import jwt
 from datetime import datetime, timedelta
 from typing import Optional
+import google.generativeai as genai
+import os
 
 SECRET_KEY = "your-secret-key-change-this-in-production"
 ALGORITHM = "HS256"
@@ -33,3 +35,28 @@ def decode_token(token: str) -> Optional[int]:
         return user_id
     except jwt.InvalidTokenError:
         return None
+
+genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+
+def generate_match_reasoning(resume_text: str, job_title: str, job_description: str, required_skills: str, match_score: int) -> str:
+    """Use Gemini to explain why a resume matches (or doesn't match) a job"""
+
+    model = genai.GenerativeModel("gemini-1.5-flash")
+
+    prompt = f"""You are a career advisor. Briefly explain why this candidate's resume matches this job posting.
+
+Job Title: {job_title}
+Required Skills: {required_skills}
+Job Description: {job_description}
+
+Candidate Resume Summary: {resume_text}
+
+Keyword Match Score: {match_score}%
+
+In 2-3 sentences, explain the strengths of this match and any notable gaps. Be specific about which skills align and which are missing. Keep it concise and professional."""
+
+    try:
+        response = model.generate_content(prompt)
+        return response.text.strip()
+    except Exception as e:
+        return f"Reasoning unavailable: {str(e)}"

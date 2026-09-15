@@ -254,6 +254,115 @@ def get_job_matches(token: str = Query(...), db: Session = Depends(get_db)):
         "matches": matches
     }
 
+@app.get("/jobs/{job_id}/match-reasoning")
+def get_match_reasoning(job_id: int, token: str = Query(...), db: Session = Depends(get_db)):
+    """Get AI-generated reasoning for why user matches a specific job"""
+
+    user = get_current_user(token, db)
+
+    job = db.query(models.Job).filter(models.Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    resume = db.query(models.Resume).filter(models.Resume.user_id == user.id).first()
+    if not resume:
+        raise HTTPException(status_code=400, detail="Upload a resume first")
+
+    resume_text = f"{resume.skills} {resume.education} {resume.experience}"
+    match_score = calculate_match_score(resume_text, job.required_skills)
+
+    reasoning = utils.generate_match_reasoning(
+        resume_text=resume_text,
+        job_title=job.title,
+        job_description=job.description,
+        required_skills=job.required_skills,
+        match_score=match_score
+    )
+
+    return {
+        "job_id": job.id,
+        "job_title": job.title,
+        "match_score": match_score,
+        "reasoning": reasoning
+    }
+
+# ============= APPLICATION ENDPOINTS =============
+
+@app.post("/jobs/{job_id}/apply")
+def apply_to_job(job_id: int, token: str = Query(...), db: Session = Depends(get_db)):
+    """Apply to a job"""
+
+    user = get_current_user(token, db)
+
+    # Check job exists
+    job = db.query(models.Job).filter(models.Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    # Prevent duplicate applications
+    existing = db.query(models.Application).filter(
+        models.Application.user_id == user.id,
+        models.Application.job_id == job_id
+    ).first()
+    if existing:
+        raise HTTPException(status_code=400, detail="You already applied to this job")
+
+    # Get resume to calculate match score
+    resume = db.query(models.Resume).filter(models.Resume.user_id == user.id).first()
+    if not resume:
+        raise HTTPException(status_code=400, detail="Upload a resume before applying")
+
+    resume_text = f"{resume.skills} {resume.education} {resume.experience}"
+    match_score = calculate_match_score(resume_text, job.required_skills)
+
+    # Save application
+    db_application = models.Application(
+        user_id=user.id,
+        job_id=job_id,
+        match_score=match_score
+    )
+    db.add(db_application)
+    db.commit()
+    db.refresh(db_application)
+
+    return {
+        "id": db_application.id,
+        "user_id": db_application.user_id,
+        "job_id": db_application.job_id,
+        "match_score": db_application.match_score,
+        "applied_at": db_application.applied_at,
+        "job_title": job.title,
+        "company": job.company
+    }
+
+@app.get("/user/applications")
+def get_my_applications(token: str = Query(...), db: Session = Depends(get_db)):
+    """Get all applications for current user"""
+
+    user = get_current_user(token, db)
+
+    applications = db.query(models.Application).filter(
+        models.Application.user_id == user.id
+    ).order_by(models.Application.applied_at.desc()).all()
+
+    result = []
+    for app_record in applications:
+        job = db.query(models.Job).filter(models.Job.id == app_record.job_id).first()
+        result.append({
+            "id": app_record.id,
+            "job_id": app_record.job_id,
+            "job_title": job.title if job else "Unknown",
+            "company": job.company if job else "Unknown",
+            "match_score": app_record.match_score,
+            "applied_at": app_record.applied_at
+        })
+
+    return {
+        "user_id": user.id,
+        "total_applications": len(result),
+        "applications": result
+    }
+    
 # ============= RESUME ENDPOINTS =============
 
 def parse_pdf_resume(file: UploadFile) -> dict:
