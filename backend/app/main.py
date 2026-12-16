@@ -1,15 +1,15 @@
-from fastapi import FastAPI, Depends, HTTPException, File, UploadFile, Query
+from fastapi import FastAPI, Depends, HTTPException, File, UploadFile, Query, Body
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
-from datetime import timedelta
-import PyPDF2
-import io
 
-from .database import engine, Base, get_db
+from .database import engine, Base, get_db, add_missing_columns
 from . import models, schemas, utils
+from .resume_parser import parse_resume_pdf, parse_resume_text
+from .skills import SKILL_ALIASES, extract_skills, parse_skill_list, skill_in_text
 
-# Create tables
+# Create tables, and add any new columns to an existing database
 Base.metadata.create_all(bind=engine)
+add_missing_columns()
 
 app = FastAPI()
 
@@ -198,18 +198,32 @@ def get_all_jobs(db: Session = Depends(get_db)):
 
 # ============= MATCHING ENDPOINT =============
 
-def calculate_match_score(resume_text: str, job_skills: str) -> int:
-    """Calculate match score between resume and job"""
-    resume_lower = resume_text.lower()
-    job_skills_lower = job_skills.lower()
-    
-    # Split skills and count matches
-    skills_list = [s.strip() for s in job_skills_lower.split(",")]
-    matched_skills = sum(1 for skill in skills_list if skill in resume_lower)
-    
-    # Calculate percentage
-    match_percentage = (matched_skills / len(skills_list)) * 100 if skills_list else 0
-    return int(match_percentage)
+def resume_full_text(resume: models.Resume) -> str:
+    """Full resume text; older rows saved before raw_text existed fall back to the stored fields."""
+    if resume.raw_text:
+        return resume.raw_text
+    return " ".join(filter(None, [resume.skills, resume.education, resume.experience]))
+
+
+def resume_skill_set(resume: models.Resume) -> set[str]:
+    """Skills stored at upload time, plus anything the dictionary finds in the full text."""
+    return set(parse_skill_list(resume.skills)) | set(extract_skills(resume_full_text(resume)))
+
+
+def compute_match(resume_skills: set[str], resume_text: str, job: models.Job) -> dict:
+    """Compare the resume's skills with the job's required skills (whole-skill matching)."""
+    required = parse_skill_list(job.required_skills)
+    matched, missing = [], []
+    for skill in required:
+        known = skill in SKILL_ALIASES
+        has_it = skill in resume_skills if known else skill_in_text(skill, resume_text)
+        (matched if has_it else missing).append(skill)
+    score = round(len(matched) / len(required) * 100) if required else 0
+    return {"match_score": score, "matched_skills": matched, "missing_skills": missing}
+
+
+def match_resume_to_job(resume: models.Resume, job: models.Job) -> dict:
+    return compute_match(resume_skill_set(resume), resume_full_text(resume), job)
 
 @app.get("/user/matches")
 def get_job_matches(token: str = Query(...), db: Session = Depends(get_db)):
@@ -223,18 +237,18 @@ def get_job_matches(token: str = Query(...), db: Session = Depends(get_db)):
     if not resume:
         raise HTTPException(status_code=404, detail="Resume not found. Please upload a resume first.")
     
-    # Combine resume data
-    resume_text = f"{resume.skills} {resume.education} {resume.experience}"
-    
-    # Get all jobs and calculate match scores
+    # Work out the resume's skills once, then compare against every job
+    resume_text = resume_full_text(resume)
+    resume_skills = resume_skill_set(resume)
+
     all_jobs = db.query(models.Job).all()
     matches = []
-    
+
     for job in all_jobs:
-        match_score = calculate_match_score(resume_text, job.required_skills)
-        
+        result = compute_match(resume_skills, resume_text, job)
+
         # Only return jobs with at least 20% match
-        if match_score >= 20:
+        if result["match_score"] >= 20:
             matches.append({
                 "id": job.id,
                 "title": job.title,
@@ -242,7 +256,7 @@ def get_job_matches(token: str = Query(...), db: Session = Depends(get_db)):
                 "description": job.description,
                 "required_skills": job.required_skills,
                 "experience_level": job.experience_level,
-                "match_score": match_score
+                **result,
             })
     
     # Sort by match score (highest first)
@@ -268,21 +282,25 @@ def get_match_reasoning(job_id: int, token: str = Query(...), db: Session = Depe
     if not resume:
         raise HTTPException(status_code=400, detail="Upload a resume first")
 
-    resume_text = f"{resume.skills} {resume.education} {resume.experience}"
-    match_score = calculate_match_score(resume_text, job.required_skills)
+    match = match_resume_to_job(resume, job)
+    match_score = match["match_score"]
 
     reasoning = utils.generate_match_reasoning(
-        resume_text=resume_text,
+        resume_text=resume_full_text(resume)[:4000],
         job_title=job.title,
         job_description=job.description,
         required_skills=job.required_skills,
-        match_score=match_score
+        match_score=match_score,
+        matched_skills=match["matched_skills"],
+        missing_skills=match["missing_skills"],
     )
 
     return {
         "job_id": job.id,
         "job_title": job.title,
         "match_score": match_score,
+        "matched_skills": match["matched_skills"],
+        "missing_skills": match["missing_skills"],
         "reasoning": reasoning
     }
 
@@ -312,8 +330,7 @@ def apply_to_job(job_id: int, token: str = Query(...), db: Session = Depends(get
     if not resume:
         raise HTTPException(status_code=400, detail="Upload a resume before applying")
 
-    resume_text = f"{resume.skills} {resume.education} {resume.experience}"
-    match_score = calculate_match_score(resume_text, job.required_skills)
+    match_score = match_resume_to_job(resume, job)["match_score"]
 
     # Save application
     db_application = models.Application(
@@ -365,21 +382,29 @@ def get_my_applications(token: str = Query(...), db: Session = Depends(get_db)):
     
 # ============= RESUME ENDPOINTS =============
 
-def parse_pdf_resume(file: UploadFile) -> dict:
-    """Parse PDF resume and extract text"""
-    try:
-        pdf_reader = PyPDF2.PdfReader(file.file)
-        text = ""
-        for page in pdf_reader.pages:
-            text += page.extract_text()
-        
-        return {
-            "skills": "extraction pending",
-            "education": text[:200] if len(text) > 200 else text,
-            "experience": text[200:400] if len(text) > 400 else text[200:]
-        }
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to parse PDF: {str(e)}")
+def resume_to_dict(resume: models.Resume) -> dict:
+    return {
+        "id": resume.id,
+        "user_id": resume.user_id,
+        "skills": resume.skills or "",
+        "education": resume.education or "",
+        "experience": resume.experience or "",
+        "projects": resume.projects or "",
+        "uploaded_at": resume.uploaded_at,
+    }
+
+
+def save_resume(db: Session, user: models.User, resume_data: dict) -> models.Resume:
+    """Replace the user's resume with newly parsed data."""
+    old_resume = db.query(models.Resume).filter(models.Resume.user_id == user.id).first()
+    if old_resume:
+        db.delete(old_resume)
+
+    db_resume = models.Resume(user_id=user.id, **resume_data)
+    db.add(db_resume)
+    db.commit()
+    db.refresh(db_resume)
+    return db_resume
 
 @app.post("/user/resume", response_model=schemas.ResumeResponse)
 async def upload_resume(token: str = Query(...), file: UploadFile = File(...), db: Session = Depends(get_db)):
@@ -392,33 +417,13 @@ async def upload_resume(token: str = Query(...), file: UploadFile = File(...), d
     if file.content_type != "application/pdf":
         raise HTTPException(status_code=400, detail="Only PDF files allowed")
     
-    # Parse resume
-    resume_data = parse_pdf_resume(file)
-    
-    # Delete old resume if exists
-    old_resume = db.query(models.Resume).filter(models.Resume.user_id == user.id).first()
-    if old_resume:
-        db.delete(old_resume)
-    
-    # Save new resume
-    db_resume = models.Resume(
-        user_id=user.id,
-        skills=resume_data["skills"],
-        education=resume_data["education"],
-        experience=resume_data["experience"]
-    )
-    db.add(db_resume)
-    db.commit()
-    db.refresh(db_resume)
-    
-    return {
-        "id": db_resume.id,
-        "user_id": db_resume.user_id,
-        "skills": db_resume.skills,
-        "education": db_resume.education,
-        "experience": db_resume.experience,
-        "uploaded_at": db_resume.uploaded_at
-    }
+    # Parse resume (reads every page; keeps the full text)
+    try:
+        resume_data = parse_resume_pdf(await file.read())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    return resume_to_dict(save_resume(db, user, resume_data))
 
 @app.get("/user/resume", response_model=schemas.ResumeResponse)
 def get_resume(token: str = Query(...), db: Session = Depends(get_db)):
@@ -429,42 +434,15 @@ def get_resume(token: str = Query(...), db: Session = Depends(get_db)):
     
     if not resume:
         raise HTTPException(status_code=404, detail="Resume not found")
-    
-    return {
-        "id": resume.id,
-        "user_id": resume.user_id,
-        "skills": resume.skills,
-        "education": resume.education,
-        "experience": resume.experience,
-        "uploaded_at": resume.uploaded_at
-    }
-@app.post("/user/resume-text")
-def upload_resume_text(token: str = Query(...), resume_text: str = Query(...), db: Session = Depends(get_db)):
-    """Upload resume as text (for testing without PDF)"""
-    
+
+    return resume_to_dict(resume)
+@app.post("/user/resume-text", response_model=schemas.ResumeResponse)
+def upload_resume_text(token: str = Query(...), resume_text: str = Body(..., embed=True), db: Session = Depends(get_db)):
+    """Upload resume as plain text (for testing without PDF).
+    Send JSON in the request body: {"resume_text": "..."}"""
+
     user = get_current_user(token, db)
-    
-    # Delete old resume if exists
-    old_resume = db.query(models.Resume).filter(models.Resume.user_id == user.id).first()
-    if old_resume:
-        db.delete(old_resume)
-    
-    # Save new resume
-    db_resume = models.Resume(
-        user_id=user.id,
-        skills=resume_text[:300],
-        education=resume_text[300:600],
-        experience=resume_text[600:]
-    )
-    db.add(db_resume)
-    db.commit()
-    db.refresh(db_resume)
-    
-    return {
-        "id": db_resume.id,
-        "user_id": db_resume.user_id,
-        "skills": db_resume.skills,
-        "education": db_resume.education,
-        "experience": db_resume.experience,
-        "uploaded_at": db_resume.uploaded_at
-    }
+    if not resume_text.strip():
+        raise HTTPException(status_code=400, detail="resume_text is empty")
+
+    return resume_to_dict(save_resume(db, user, parse_resume_text(resume_text)))

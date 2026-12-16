@@ -33,6 +33,7 @@ class ResumeResponse(BaseModel):
     skills: str
     education: str
     experience: str
+    projects: Optional[str] = ""
     uploaded_at: datetime
     
     class Config:
