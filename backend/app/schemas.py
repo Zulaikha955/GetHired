@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from typing import Optional
 from datetime import datetime
 
@@ -17,9 +17,8 @@ class UserResponse(BaseModel):
     email: str
     name: str
     created_at: datetime
-    
-    class Config:
-        from_attributes = True
+
+    model_config = ConfigDict(from_attributes=True)
 
 class TokenResponse(BaseModel):
     access_token: str
@@ -35,9 +34,8 @@ class ResumeResponse(BaseModel):
     experience: str
     projects: Optional[str] = ""
     uploaded_at: datetime
-    
-    class Config:
-        from_attributes = True
+
+    model_config = ConfigDict(from_attributes=True)
 
 # Job schemas
 class JobResponse(BaseModel):
@@ -47,9 +45,8 @@ class JobResponse(BaseModel):
     description: str
     required_skills: str
     experience_level: str
-    
-    class Config:
-        from_attributes = True
+
+    model_config = ConfigDict(from_attributes=True)
 
 # Application schemas
 class ApplicationResponse(BaseModel):
@@ -60,5 +57,4 @@ class ApplicationResponse(BaseModel):
     applied_at: datetime
     job: JobResponse
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

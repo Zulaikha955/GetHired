@@ -1,6 +1,11 @@
 from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
-from datetime import datetime
+from datetime import datetime, timezone
 from .database import Base
+
+
+def utcnow() -> datetime:
+    """Current UTC time (stored without timezone, as SQLite expects)"""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 class User(Base):
     __tablename__ = "users"
@@ -9,7 +14,7 @@ class User(Base):
     email = Column(String, unique=True, index=True)
     name = Column(String)
     password = Column(String)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
 class Resume(Base):
     __tablename__ = "resumes"
@@ -21,7 +26,7 @@ class Resume(Base):
     education = Column(Text)
     experience = Column(Text)
     projects = Column(Text)
-    uploaded_at = Column(DateTime, default=datetime.utcnow)
+    uploaded_at = Column(DateTime, default=utcnow)
 
 class Job(Base):
     __tablename__ = "jobs"
@@ -32,7 +37,7 @@ class Job(Base):
     description = Column(Text)
     required_skills = Column(Text)  # JSON
     experience_level = Column(String)  # junior, mid, senior
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
 class Application(Base):
     __tablename__ = "applications"
@@ -41,4 +46,4 @@ class Application(Base):
     user_id = Column(Integer, ForeignKey("users.id"))
     job_id = Column(Integer, ForeignKey("jobs.id"))
     match_score = Column(Integer)  # 0-100
-    applied_at = Column(DateTime, default=datetime.utcnow)
+    applied_at = Column(DateTime, default=utcnow)

@@ -1,6 +1,6 @@
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import bcrypt
@@ -38,9 +38,9 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 def create_access_token(user_id: int, expires_delta: Optional[timedelta] = None) -> str:
     """Create a JWT token"""
     if expires_delta:
-        expire = datetime.utcnow() + expires_delta
+        expire = datetime.now(timezone.utc) + expires_delta
     else:
-        expire = datetime.utcnow() + timedelta(days=7)
+        expire = datetime.now(timezone.utc) + timedelta(days=7)
 
     to_encode = {"user_id": user_id, "exp": expire}
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
@@ -100,8 +100,9 @@ def generate_match_reasoning(resume_text: str, job_title: str, job_description: 
                                    "GEMINI_API_KEY is not set in backend/.env")
 
     prompt = f"""You are a career advisor for students and junior candidates.
-Explain how well this candidate fits the job. Base every point on the resume text and the skill
-comparison below; do not invent experience the resume does not show.
+The candidate will read your answer in the app, so speak to them directly as "you" / "your"
+(never use their name or "the candidate"). Explain how well they fit the job. Base every point on
+the resume text and the skill comparison below; do not invent experience the resume does not show.
 
 JOB
 Title: {job_title}

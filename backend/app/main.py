@@ -1,8 +1,11 @@
-from fastapi import FastAPI, Depends, HTTPException, File, UploadFile, Query, Body
+import os
+
+from fastapi import FastAPI, Depends, HTTPException, File, UploadFile, Body
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
-from .database import engine, Base, get_db, add_missing_columns
+from .database import engine, Base, SessionLocal, get_db, add_missing_columns
 from . import models, schemas, utils
 from .resume_parser import parse_resume_pdf, parse_resume_text
 from .skills import SKILL_ALIASES, extract_skills, parse_skill_list, skill_in_text
@@ -11,12 +14,16 @@ from .skills import SKILL_ALIASES, extract_skills, parse_skill_list, skill_in_te
 Base.metadata.create_all(bind=engine)
 add_missing_columns()
 
-app = FastAPI()
+app = FastAPI(title="GetHired API")
 
 # Allow frontend to talk to backend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://localhost:8501"],
+    allow_origins=[
+        "http://localhost:3000",   # Create React App
+        "http://localhost:5173",   # Vite (React frontend)
+        "http://localhost:8501",   # Streamlit
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -95,16 +102,42 @@ def login(user_data: schemas.UserLogin, db: Session = Depends(get_db)):
         }
     }
 
-def get_current_user(token: str = Query(...), db: Session = Depends(get_db)) -> models.User:
-    """Get current user from token"""
-    user_id = utils.decode_token(token)
+# Reads "Authorization: Bearer <token>" and adds the Authorize button to /docs
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> models.User:
+    """Get the logged-in user from the Authorization header"""
+    unauthorized = HTTPException(
+        status_code=401,
+        detail="Not logged in or token expired",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if credentials is None:
+        raise unauthorized
+
+    user_id = utils.decode_token(credentials.credentials)
     if not user_id:
-        raise HTTPException(status_code=401, detail="Invalid token")
-    
+        raise unauthorized
+
     user = db.query(models.User).filter(models.User.id == user_id).first()
     if not user:
-        raise HTTPException(status_code=401, detail="User not found")
-    
+        raise unauthorized
+
+    return user
+
+
+def admin_emails() -> set[str]:
+    return {e.strip().lower() for e in os.getenv("ADMIN_EMAILS", "").split(",") if e.strip()}
+
+
+def require_admin(user: models.User = Depends(get_current_user)) -> models.User:
+    """Only emails listed in ADMIN_EMAILS (backend/.env) may use admin endpoints"""
+    if user.email.lower() not in admin_emails():
+        raise HTTPException(status_code=403, detail="Admin access required")
     return user
 
 @app.get("/user/me", response_model=schemas.UserResponse)
@@ -119,15 +152,11 @@ def get_user(current_user: models.User = Depends(get_current_user)):
 
 # ============= JOBS ENDPOINTS =============
 
-@app.post("/admin/seed-jobs")
-def seed_jobs(db: Session = Depends(get_db)):
-    """Seed database with sample jobs (for testing)"""
-    
-    # Check if jobs already exist
-    existing = db.query(models.Job).count()
-    if existing > 0:
-        return {"message": f"{existing} jobs already exist"}
-    
+def seed_sample_jobs(db: Session) -> int:
+    """Add the sample jobs if the jobs table is empty. Returns how many were added."""
+    if db.query(models.Job).count() > 0:
+        return 0
+
     sample_jobs = [
         {
             "title": "Junior Python Developer",
@@ -174,11 +203,23 @@ def seed_jobs(db: Session = Depends(get_db)):
     ]
     
     for job_data in sample_jobs:
-        db_job = models.Job(**job_data)
-        db.add(db_job)
-    
+        db.add(models.Job(**job_data))
     db.commit()
-    return {"message": f"Seeded {len(sample_jobs)} jobs"}
+    return len(sample_jobs)
+
+
+# Sample jobs are added automatically on startup, so local testing needs no admin step
+with SessionLocal() as _db:
+    seed_sample_jobs(_db)
+
+
+@app.post("/admin/seed-jobs")
+def seed_jobs(admin: models.User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Re-add the sample jobs if the table is empty (admin only)"""
+    added = seed_sample_jobs(db)
+    if added == 0:
+        return {"message": f"{db.query(models.Job).count()} jobs already exist"}
+    return {"message": f"Seeded {added} jobs"}
 
 @app.get("/jobs", response_model=list[schemas.JobResponse])
 def get_all_jobs(db: Session = Depends(get_db)):
@@ -226,11 +267,9 @@ def match_resume_to_job(resume: models.Resume, job: models.Job) -> dict:
     return compute_match(resume_skill_set(resume), resume_full_text(resume), job)
 
 @app.get("/user/matches")
-def get_job_matches(token: str = Query(...), db: Session = Depends(get_db)):
+def get_job_matches(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Get job matches for current user based on their resume"""
     
-    # Get current user
-    user = get_current_user(token, db)
     
     # Get user's resume
     resume = db.query(models.Resume).filter(models.Resume.user_id == user.id).first()
@@ -269,10 +308,9 @@ def get_job_matches(token: str = Query(...), db: Session = Depends(get_db)):
     }
 
 @app.get("/jobs/{job_id}/match-reasoning")
-def get_match_reasoning(job_id: int, token: str = Query(...), db: Session = Depends(get_db)):
+def get_match_reasoning(job_id: int, user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Get AI-generated reasoning for why user matches a specific job"""
 
-    user = get_current_user(token, db)
 
     job = db.query(models.Job).filter(models.Job.id == job_id).first()
     if not job:
@@ -307,10 +345,9 @@ def get_match_reasoning(job_id: int, token: str = Query(...), db: Session = Depe
 # ============= APPLICATION ENDPOINTS =============
 
 @app.post("/jobs/{job_id}/apply")
-def apply_to_job(job_id: int, token: str = Query(...), db: Session = Depends(get_db)):
+def apply_to_job(job_id: int, user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Apply to a job"""
 
-    user = get_current_user(token, db)
 
     # Check job exists
     job = db.query(models.Job).filter(models.Job.id == job_id).first()
@@ -353,10 +390,9 @@ def apply_to_job(job_id: int, token: str = Query(...), db: Session = Depends(get
     }
 
 @app.get("/user/applications")
-def get_my_applications(token: str = Query(...), db: Session = Depends(get_db)):
+def get_my_applications(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Get all applications for current user"""
 
-    user = get_current_user(token, db)
 
     applications = db.query(models.Application).filter(
         models.Application.user_id == user.id
@@ -407,11 +443,9 @@ def save_resume(db: Session, user: models.User, resume_data: dict) -> models.Res
     return db_resume
 
 @app.post("/user/resume", response_model=schemas.ResumeResponse)
-async def upload_resume(token: str = Query(...), file: UploadFile = File(...), db: Session = Depends(get_db)):
+async def upload_resume(user: models.User = Depends(get_current_user), file: UploadFile = File(...), db: Session = Depends(get_db)):
     """Upload and parse resume"""
     
-    # Get current user
-    user = get_current_user(token, db)
     
     # Check file is PDF
     if file.content_type != "application/pdf":
@@ -426,10 +460,9 @@ async def upload_resume(token: str = Query(...), file: UploadFile = File(...), d
     return resume_to_dict(save_resume(db, user, resume_data))
 
 @app.get("/user/resume", response_model=schemas.ResumeResponse)
-def get_resume(token: str = Query(...), db: Session = Depends(get_db)):
+def get_resume(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Get user's resume"""
     
-    user = get_current_user(token, db)
     resume = db.query(models.Resume).filter(models.Resume.user_id == user.id).first()
     
     if not resume:
@@ -437,11 +470,10 @@ def get_resume(token: str = Query(...), db: Session = Depends(get_db)):
 
     return resume_to_dict(resume)
 @app.post("/user/resume-text", response_model=schemas.ResumeResponse)
-def upload_resume_text(token: str = Query(...), resume_text: str = Body(..., embed=True), db: Session = Depends(get_db)):
+def upload_resume_text(user: models.User = Depends(get_current_user), resume_text: str = Body(..., embed=True), db: Session = Depends(get_db)):
     """Upload resume as plain text (for testing without PDF).
     Send JSON in the request body: {"resume_text": "..."}"""
 
-    user = get_current_user(token, db)
     if not resume_text.strip():
         raise HTTPException(status_code=400, detail="resume_text is empty")
 

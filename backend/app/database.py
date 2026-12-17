@@ -1,12 +1,16 @@
+import os
+
+from dotenv import load_dotenv
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-# SQLite for now (switch to PostgreSQL later if needed)
-DATABASE_URL = "sqlite:///./gethired.db"
+load_dotenv()
 
-engine = create_engine(
-    DATABASE_URL, connect_args={"check_same_thread": False}
-)
+# SQLite by default; set DATABASE_URL in .env to use PostgreSQL later
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./gethired.db")
+
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 Base = declarative_base()
